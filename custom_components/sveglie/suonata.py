@@ -29,6 +29,7 @@ class EntitaDispositivo:
     ferma: str | None = None  # button "Stop ringing" (hassmic)
     volume_timer: str | None = None  # number "Timer volume" (hassmic con volumi separati)
     satellite: str | None = None
+    timer_list: str | None = None  # HA 2026.12+: i timer ESPHome vivono in un'entità timer_list
 
 
 def trova_entita(hass: HomeAssistant, device_id: str) -> EntitaDispositivo:
@@ -50,6 +51,8 @@ def trova_entita(hass: HomeAssistant, device_id: str) -> EntitaDispositivo:
             trovate.ferma = voce.entity_id
         elif voce.domain == "number" and "timer_volume" in chiave:
             trovate.volume_timer = voce.entity_id
+        elif voce.domain == "timer_list" and trovate.timer_list is None:
+            trovate.timer_list = voce.entity_id
     return trovate
 
 
@@ -127,7 +130,22 @@ class Suonata:
             return None
         return st.state == "on"
 
-    def _avvia_suono(self) -> bool:
+    async def _avvia_suono(self) -> bool:
+        """Fa partire un timer di 1 s sul satellite: allo scadere il satellite squilla."""
+        if self.entita.timer_list:
+            # HA 2026.12+: ESPHome non registra più i timer nel TimerManager di intent,
+            # li tiene in un'entità timer_list che li inoltra al dispositivo.
+            try:
+                await self.hass.services.async_call(
+                    "timer_list", "create_timer",
+                    {"entity_id": self.entita.timer_list, "name": self.nome, "duration": {"seconds": 1}},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning("Non sono riuscito ad avviare il timer su %s: %s", self.device_id, err)
+            else:
+                return True
+
         from homeassistant.components.intent.const import TIMER_DATA  # noqa: PLC0415
 
         gestore_timer = self.hass.data.get(TIMER_DATA)
@@ -251,7 +269,7 @@ class Suonata:
                 await self._imposta_volume(finale)
 
             inizio = time.monotonic()
-            if self._non_raggiungibile() or not self._avvia_suono():
+            if self._non_raggiungibile() or not await self._avvia_suono():
                 await self._piano_b(inizio)
                 return
 
@@ -279,7 +297,7 @@ class Suonata:
                     await self._imposta_volume(inizio_vol + (finale - inizio_vol) * quota)
                 if stato and time.monotonic() - ultimo_riarmo >= RIARMO_SECONDI:
                     ultimo_riarmo = time.monotonic()
-                    self._avvia_suono()
+                    await self._avvia_suono()
             _LOGGER.debug("Sveglia scaduta dopo %s s: la fermo", self.durata)
             await self.async_ferma()
         finally:
